@@ -6,7 +6,7 @@
 
 - Debian 13 или Ubuntu 24.04 с работающим systemd и пакетами Java 21 и OpenJFX в apt. В Ubuntu пакет OpenJFX находится в репозитории Universe.
 - Для Debian 12 с отдельно установленной Java 21 передайте её путь командой `sudo env JAVA_BIN=/путь/к/bin/java bash install_farmbazis.sh`.
-- Git для клонирования, доступ к GitHub, репозиториям apt, `office.farmbazis.ru`, Maven Central и вашему IMAP-серверу.
+- Git для клонирования, доступ к GitHub, репозиториям apt, `office.xxxxx.ru`, Maven Central и вашему IMAP-серверу.
 
 ## Установка
 
