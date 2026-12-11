@@ -583,5 +583,3 @@ echo "Готово! Дальше выполните:"
 echo "  1) farmbazis-ctl config"
 echo "  2) farmbazis-ctl test-imap"
 echo "  3) farmbazis-ctl run-now"
-EOF
-chmod +x /root/install_farmbazis.sh
