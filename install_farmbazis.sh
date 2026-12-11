@@ -1,4 +1,3 @@
-cat <<'EOF' > /root/install_farmbazis.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
