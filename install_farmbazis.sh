@@ -326,11 +326,12 @@ def fetch_confirm_code(config, since):
             status, data = mailbox.uid("SEARCH", None, f'(HEADER FROM "{SENDER}")')
             if status != "OK":
                 raise RuntimeError("Сервер IMAP отклонил поиск письма")
-            for uid in reversed(data[0].split()[-15:]):
+            messages = data[0] if data and data[0] else b""
+            for uid in reversed(messages.split()[-15:]):
                 status, parts = mailbox.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (FROM DATE SUBJECT)])")
                 if status != "OK":
                     continue
-                raw = next((part[1] for part in parts if isinstance(part, tuple)), None)
+                raw = next((part[1] for part in (parts or []) if isinstance(part, tuple)), None)
                 if raw is None:
                     continue
                 msg = BytesParser(policy=email.policy.default).parsebytes(raw)
@@ -574,9 +575,15 @@ if ! id -u "$RUN_USER" >/dev/null 2>&1; then
 fi
 chmod 0755 "$stage"
 jars="$stage/release/jars"
-runuser -u "$RUN_USER" -- "$JAVA_BIN" \
-    --module-path "$JFX_PATH" --add-modules "$JFX_MODULES" \
-    --dry-run -cp "$jars/WebClient.jar:$jars/lib/*:$jars/compat/*" "$MAIN_CLASS"
+xvfb_log="$stage/xvfb.log"
+install -o "$RUN_USER" -m 0600 /dev/null "$xvfb_log"
+if ! runuser -u "$RUN_USER" -- /usr/bin/xvfb-run \
+    -a -e "$xvfb_log" -s "-screen 0 1280x720x24 -nolisten tcp" \
+    "$JAVA_BIN" --module-path "$JFX_PATH" --add-modules "$JFX_MODULES" \
+    --dry-run -cp "$jars/WebClient.jar:$jars/lib/*:$jars/compat/*" "$MAIN_CLASS"; then
+    cat "$xvfb_log" >&2
+    fail "Проверка Xvfb или Java не прошла"
+fi
 
 cat > "$stage/$SERVICE_NAME" <<'SERVICE'
 [Unit]
@@ -595,7 +602,7 @@ LoadCredential=farmbazis.env:/etc/farmbazis.env
 UMask=0077
 NoNewPrivileges=true
 TimeoutStartSec=4min
-ExecStart=/usr/bin/xvfb-run -a -e /dev/stderr -s "-screen 0 1280x720x24 -nolisten tcp" /usr/bin/python3 -u /opt/farmbazis/current/farmbazis.py --login
+ExecStart=/usr/bin/xvfb-run -a -e /var/lib/farmbazis/xvfb.log -s "-screen 0 1280x720x24 -nolisten tcp" /usr/bin/python3 -u /opt/farmbazis/current/farmbazis.py --login
 SERVICE
 
 cat > "$stage/$TIMER_NAME" <<'TIMER'
