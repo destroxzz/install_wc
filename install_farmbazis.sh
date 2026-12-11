@@ -5,6 +5,7 @@ umask 022
 APP_DIR=/opt/farmbazis
 ENV_FILE=/etc/farmbazis.env
 SERVICE_NAME=farmbazis-autologin.service
+SCHEDULED_NAME=farmbazis-autologin-scheduled.service
 TIMER_NAME=farmbazis-autologin.timer
 SYSTEMD_DIR=/etc/systemd/system
 RUN_USER=farmbazis
@@ -16,7 +17,7 @@ JNLP_URL="${JNLP_URL:-https://office.farmbazis.ru/WebClient/WebClient.jnlp}"
 usage() {
     cat <<'USAGE'
 Использование
-  sudo bash install_farmbazis.sh               Установить или обновить и спросить настройки
+  sudo bash install_farmbazis.sh               Установить или обновить и спросить настройки и время запуска
   sudo bash install_farmbazis.sh --no-config   Установить или обновить без вопросов
   bash install_farmbazis.sh --check-downloads   Проверить загрузку JNLP, JAR и JAXB без установки
 
@@ -199,6 +200,7 @@ DOWNLOAD_PY
 
 write_runtime() {
     cat > "$1/farmbazis.py" <<'RUNTIME_PY'
+from datetime import date, timedelta
 import email.policy
 from email.parser import BytesParser
 from email.utils import parseaddr, parsedate_to_datetime
@@ -216,8 +218,12 @@ import time
 
 
 ENV_PATH = Path("/etc/farmbazis.env")
+CALENDAR_PATH = Path("/etc/farmbazis-calendar.conf")
 SERVICE = "farmbazis-autologin.service"
+SCHEDULED = "farmbazis-autologin-scheduled.service"
 TIMER = "farmbazis-autologin.timer"
+START_TIME_PATH = Path("/etc/systemd/system") / f"{TIMER}.d" / "60-farmbazis-start-time.conf"
+DEFAULT_START_WINDOW = "08:15–08:50"
 RELEASE = Path(__file__).resolve().parent
 DEFAULTS = {
     "FB_USER": "",
@@ -228,6 +234,16 @@ DEFAULTS = {
     "IMAP_PASS": "",
 }
 SENDER = "reports@farmbazis.ru"
+FEDERAL_HOLIDAYS = ((2, 23), (3, 8), (5, 1), (5, 9), (6, 12), (11, 4))
+# Переносы из постановлений Правительства РФ № 1466 на 2026 год и № 1187 на 2027 год.
+MOVED_DAYS = {
+    date(2026, 1, 9): False,
+    date(2026, 12, 31): False,
+    date(2027, 2, 20): True,
+    date(2027, 2, 22): False,
+    date(2027, 11, 5): False,
+    date(2027, 12, 31): False,
+}
 
 
 def read_config(path=ENV_PATH):
@@ -244,17 +260,100 @@ def read_config(path=ENV_PATH):
     return config
 
 
+def write_text_atomically(path, content, mode):
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(content)
+        os.chmod(name, mode)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def write_config(config):
     if any("\n" in value or "\r" in value for value in config.values()):
         raise ValueError("Параметры должны быть однострочными")
-    fd, name = tempfile.mkstemp(prefix=".farmbazis.env.", dir=ENV_PATH.parent)
+    content = "".join(f"{key}='{value}'\n" for key, value in config.items())
+    write_text_atomically(ENV_PATH, content, 0o600)
+
+
+def parse_start_time(value):
+    if value == "default":
+        return ""
+    if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+        return value
+    raise ValueError("Укажите время в формате ЧЧ:ММ (00:00–23:59) или default")
+
+
+def read_start_time():
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            for key, value in config.items():
-                file.write(f"{key}='{value}'\n")
-        os.replace(name, ENV_PATH)
-    finally:
-        Path(name).unlink(missing_ok=True)
+        content = START_TIME_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    match = re.search(r"^OnCalendar=\*-\*-\* ([0-9]{2}:[0-9]{2}):00$", content, re.MULTILINE)
+    if match is None:
+        raise ValueError(f"Проверьте время в {START_TIME_PATH} или задайте его через farmbazis-ctl set-time")
+    return parse_start_time(match[1])
+
+
+def save_start_time(start_time):
+    if not start_time:
+        START_TIME_PATH.unlink(missing_ok=True)
+        return
+    START_TIME_PATH.parent.mkdir(mode=0o755, exist_ok=True)
+    content = f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {start_time}:00\nRandomizedDelaySec=0\n"
+    write_text_atomically(START_TIME_PATH, content, 0o644)
+
+
+def parse_date(value):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("Введите дату в формате ГГГГ-ММ-ДД")
+    return date.fromisoformat(value)
+
+
+def calendar_override(day):
+    try:
+        lines = CALENDAR_PATH.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    override = None
+    for number, line in enumerate(lines, start=1):
+        parts = line.partition("#")[0].split()
+        if not parts:
+            continue
+        try:
+            action, interval = parts
+            start, separator, end = interval.partition("..")
+            first = parse_date(start)
+            last = parse_date(end) if separator else first
+            if action not in ("off", "work") or last < first:
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                f"{CALENDAR_PATH}, строка {number}. Укажите off или work и дату "
+                "ГГГГ-ММ-ДД либо диапазон ГГГГ-ММ-ДД..ГГГГ-ММ-ДД"
+            ) from None
+        if first <= day <= last:
+            override = action == "work"
+    return override
+
+
+def is_workday(day):
+    override = calendar_override(day)
+    if override is not None:
+        return override
+    if day in MOVED_DAYS:
+        return MOVED_DAYS[day]
+    if day.weekday() >= 5 or (day.month == 1 and day.day <= 8):
+        return False
+    for month, number in FEDERAL_HOLIDAYS:
+        holiday = date(day.year, month, number)
+        if day == holiday:
+            return False
+        if holiday.weekday() >= 5 and day == holiday + timedelta(days=7 - holiday.weekday()):
+            return False
+    return True
 
 
 def validate(config, *keys):
@@ -295,8 +394,23 @@ def configure():
             value = input(f"{label}{hint}: ").strip()
         config[key] = value or current
     validate(config, "FB_USER", "FB_PASS", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
+    current_time = read_start_time()
+    while True:
+        choice = input(
+            f"Время автозапуска по времени сервера [{current_time or DEFAULT_START_WINDOW}] "
+            "(ЧЧ:ММ, Enter — оставить, default — исходный интервал): "
+        ).strip()
+        try:
+            start_time = parse_start_time(choice) if choice else current_time
+        except ValueError as exc:
+            print(exc)
+            continue
+        break
     write_config(config)
+    if start_time != current_time:
+        save_start_time(start_time)
     print(f"Настройки сохранены в {ENV_PATH}.")
+    print(f"Время автозапуска: {start_time or DEFAULT_START_WINDOW} по времени сервера.")
 
 
 def open_imap(config):
@@ -439,33 +553,61 @@ def main():
     args = sys.argv[1:]
     if args in ([], ["help"], ["--help"]):
         print(
-            "farmbazis-ctl config     — настроить WebClient и почту, включить расписание\n"
-            "farmbazis-ctl test-imap  — проверить подключение к INBOX\n"
-            "farmbazis-ctl run-now    — запустить один вход через systemd\n"
-            "farmbazis-ctl status     — показать расписание и журнал последнего запуска\n"
-            "farmbazis-ctl restart    — перезапустить расписание"
+            "farmbazis-ctl config          — настроить WebClient, почту и время автозапуска\n"
+            "farmbazis-ctl set-time ЧЧ:ММ  — задать время по серверу (default возвращает исходный интервал)\n"
+            "farmbazis-ctl calendar [ГГГГ-ММ-ДД] — проверить день по календарю\n"
+            "farmbazis-ctl test-imap       — проверить подключение к INBOX\n"
+            "farmbazis-ctl run-now         — запустить один вход через systemd\n"
+            "farmbazis-ctl status          — показать таймер и журнал запусков\n"
+            "farmbazis-ctl restart         — перезапустить расписание"
         )
         return
     if args == ["--login"]:
         path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / ENV_PATH.name
         run_login(read_config(path))
         return
+    if args == ["--check-calendar"]:
+        day = date.today()
+        if not is_workday(day):
+            print(f"Автозапуск пропущен. {day:%d.%m.%Y} — выходной по календарю.")
+            sys.exit(1)
+        return
+    if args[:1] == ["calendar"] and len(args) <= 2:
+        day = parse_date(args[1]) if len(args) == 2 else date.today()
+        day_type = "рабочий день" if is_workday(day) else "выходной"
+        print(f"{day:%d.%m.%Y} — {day_type} по календарю автозапуска")
+        return
     if args == ["status"]:
         subprocess.run(["systemctl", "list-timers", "--all", "--no-pager", TIMER], check=True)
-        subprocess.run(["journalctl", "--unit", SERVICE, "--no-pager", "-n", "15"], check=True)
+        subprocess.run(["journalctl", "--unit", SCHEDULED, "--unit", SERVICE, "--no-pager", "-n", "15"], check=True)
         return
     if os.geteuid() != 0:
         raise ValueError("Запустите команду через sudo")
     if args == ["--init-config"]:
         if not ENV_PATH.exists():
             write_config(DEFAULTS)
+        if not CALENDAR_PATH.exists():
+            write_text_atomically(
+                CALENDAR_PATH,
+                "# Дополнительные правила автозапуска. Даты в формате ГГГГ-ММ-ДД.\n"
+                "# off 2027-07-12..2027-07-16\n"
+                "# work 2027-07-17\n",
+                0o644,
+            )
     elif args == ["--check-config"]:
         validate(read_config(), "FB_USER", "FB_PASS", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
     elif args == ["--configure-only"]:
         configure()
     elif args in (["config"], ["set"], ["creds"]):
         configure()
-        subprocess.run(["systemctl", "enable", "--now", TIMER], check=True)
+        subprocess.run(["systemctl", "enable", TIMER], check=True)
+        subprocess.run(["systemctl", "restart", TIMER], check=True)
+    elif args[:1] == ["set-time"] and len(args) == 2:
+        start_time = parse_start_time(args[1])
+        save_start_time(start_time)
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "try-restart", TIMER], check=True)
+        print(f"Время автозапуска: {start_time or DEFAULT_START_WINDOW} по времени сервера.")
     elif args == ["test-imap"]:
         with open_imap(read_config()):
             print("IMAP OK. Папка INBOX доступна.")
@@ -528,7 +670,7 @@ configure_now=false
 if [[ ${1:-} != --no-config ]]; then
     [[ -t 0 ]] || fail "Откройте терминал для настройки или передайте --no-config"
     while true; do
-        read -r -p "Ввести настройки WebClient и почты после установки? [Д/н] " answer
+        read -r -p "Настроить WebClient, почту и время автозапуска после установки? [Д/н] " answer
         case "$answer" in
             ""|д|Д|да|Да|y|Y|yes) configure_now=true; break ;;
             н|Н|нет|Нет|n|N|no) break ;;
@@ -605,21 +747,32 @@ TimeoutStartSec=4min
 ExecStart=/usr/bin/xvfb-run -a -e /var/lib/farmbazis/xvfb.log -s "-screen 0 1280x720x24 -nolisten tcp" /usr/bin/python3 -u /opt/farmbazis/current/farmbazis.py --login
 SERVICE
 
+cat > "$stage/$SCHEDULED_NAME" <<'SCHEDULED'
+[Unit]
+Description=FarmBazis WebClient scheduled login calendar check
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/python3 -u /opt/farmbazis/current/farmbazis.py --check-calendar
+ExecStart=/usr/bin/systemctl --no-block start farmbazis-autologin.service
+SCHEDULED
+
 cat > "$stage/$TIMER_NAME" <<'TIMER'
 [Unit]
-Description=FarmBazis WebClient weekday login schedule
+Description=FarmBazis WebClient login schedule
 
 [Timer]
-OnCalendar=Mon..Fri *-*-* 08:15:00
+OnCalendar=*-*-* 08:15:00
 RandomizedDelaySec=35min
 AccuracySec=1s
 Persistent=false
+Unit=farmbazis-autologin-scheduled.service
 
 [Install]
 WantedBy=timers.target
 TIMER
 
-systemd-analyze verify "$stage/$SERVICE_NAME" "$stage/$TIMER_NAME"
+systemd-analyze verify "$stage/$SERVICE_NAME" "$stage/$SCHEDULED_NAME" "$stage/$TIMER_NAME"
 
 step=настройка
 umask 077
@@ -651,7 +804,7 @@ fi
 release="$(date -u +%Y%m%dT%H%M%SZ)-${stage##*.}"
 mv -T -- "$stage/release" "$APP_DIR/releases/$release"
 ln -s -- "releases/$release" "$stage/current"
-install -m 0644 "$stage/$SERVICE_NAME" "$stage/$TIMER_NAME" "$SYSTEMD_DIR/"
+install -m 0644 "$stage/$SERVICE_NAME" "$stage/$SCHEDULED_NAME" "$stage/$TIMER_NAME" "$SYSTEMD_DIR/"
 cat > "$stage/farmbazis-ctl" <<'CTL'
 #!/bin/sh
 exec /usr/bin/python3 /opt/farmbazis/current/farmbazis.py "$@"
@@ -661,7 +814,8 @@ mv -Tf -- "$stage/current" "$APP_DIR/current"
 systemctl daemon-reload
 
 if "$enable_timer" && python3 "$APP_DIR/current/farmbazis.py" --check-config; then
-    systemctl enable --now "$TIMER_NAME"
+    systemctl --no-reload enable "$TIMER_NAME"
+    systemctl restart "$TIMER_NAME"
     printf 'Готово. Расписание включено. Проверка: sudo farmbazis-ctl test-imap\n'
 else
     if systemctl is-active --quiet "$TIMER_NAME" || systemctl is-enabled --quiet "$TIMER_NAME" 2>/dev/null; then
