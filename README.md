@@ -61,3 +61,23 @@ IMAP
 Пароль приложений из ЛК рамблер.
 
 Можно использовать и другую почту, но без двойной аутентификации и всяких подтверждений в приложении, mail не подойдет в этом плане, Gmail скорее всего тоже.
+
+//////////////////////////////////////
+
+Удаление
+
+systemctl stop farmbazis-autologin.service 2>/dev/null || true
+systemctl disable farmbazis-autologin.service 2>/dev/null || true
+pkill -f "ru.farmnet.webclient.WebClient" 2>/dev/null || true
+pkill -f "farmbazis_autologin.py" 2>/dev/null || true
+
+rm -rf /opt/farmbazis
+rm -f /etc/systemd/system/farmbazis-autologin.service
+rm -f /usr/local/bin/farmbazis-ctl
+rm -f /etc/farmbazis.env
+rm -f /tmp/webclient_autologin.log /tmp/after_enter.png /tmp/step2_after_email.png
+systemctl daemon-reload
+
+Проверка 
+
+ls -la /opt/farmbazis /etc/farmbazis.env /usr/local/bin/farmbazis-ctl 2>/dev/null ничего не выводит — старые файлы удалены.
