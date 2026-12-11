@@ -224,6 +224,7 @@ SCHEDULED = "farmbazis-autologin-scheduled.service"
 TIMER = "farmbazis-autologin.timer"
 START_TIME_PATH = Path("/etc/systemd/system") / f"{TIMER}.d" / "60-farmbazis-start-time.conf"
 DEFAULT_START_WINDOW = "08:15–08:50"
+CLOCK_PATTERN = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
 RELEASE = Path(__file__).resolve().parent
 DEFAULTS = {
     "FB_USER": "",
@@ -278,31 +279,57 @@ def write_config(config):
     write_text_atomically(ENV_PATH, content, 0o600)
 
 
-def parse_start_time(value):
+def clock_minutes(value):
+    hours, minutes = map(int, value.split(":"))
+    return hours * 60 + minutes
+
+
+def parse_schedule(value):
     if value == "default":
-        return ""
-    if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
-        return value
-    raise ValueError("Укажите время в формате ЧЧ:ММ (00:00–23:59) или default")
+        return "", 0
+    match = re.fullmatch(rf"({CLOCK_PATTERN})(?:\s*[-–—]\s*({CLOCK_PATTERN}))?", value)
+    if match is None:
+        raise ValueError("Введите время 08:55, интервал 08:55-09:07 или default")
+    start, end = match.groups()
+    if end is None:
+        return start, 0
+    delay = clock_minutes(end) - clock_minutes(start)
+    if delay <= 0:
+        raise ValueError("Конец интервала должен быть позже начала в пределах одних суток")
+    return start, delay
 
 
-def read_start_time():
+def format_schedule(schedule):
+    start, delay = schedule
+    if not start:
+        return DEFAULT_START_WINDOW
+    if not delay:
+        return start
+    hours, minutes = divmod(clock_minutes(start) + delay, 60)
+    return f"{start}–{hours:02d}:{minutes:02d}"
+
+
+def read_schedule():
     try:
         content = START_TIME_PATH.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return ""
-    match = re.search(r"^OnCalendar=\*-\*-\* ([0-9]{2}:[0-9]{2}):00$", content, re.MULTILINE)
-    if match is None:
-        raise ValueError(f"Проверьте время в {START_TIME_PATH} или задайте его через farmbazis-ctl set-time")
-    return parse_start_time(match[1])
+        return "", 0
+    start = re.search(rf"^OnCalendar=\*-\*-\* ({CLOCK_PATTERN}):00$", content, re.MULTILINE)
+    delay = re.search(r"^RandomizedDelaySec=(?:([0-9]{1,4})min|0)$", content, re.MULTILINE)
+    if start and delay:
+        minutes = int(delay[1] or "0")
+        if clock_minutes(start[1]) + minutes < 24 * 60:
+            return start[1], minutes
+    raise ValueError(f"Проверьте время в {START_TIME_PATH} или задайте его через farmbazis-ctl set-time")
 
 
-def save_start_time(start_time):
-    if not start_time:
+def save_schedule(schedule):
+    start, delay = schedule
+    if not start:
         START_TIME_PATH.unlink(missing_ok=True)
         return
     START_TIME_PATH.parent.mkdir(mode=0o755, exist_ok=True)
-    content = f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {start_time}:00\nRandomizedDelaySec=0\n"
+    content = f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {start}:00\nRandomizedDelaySec={delay}min\n"
     write_text_atomically(START_TIME_PATH, content, 0o644)
 
 
@@ -394,23 +421,21 @@ def configure():
             value = input(f"{label}{hint}: ").strip()
         config[key] = value or current
     validate(config, "FB_USER", "FB_PASS", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
-    current_time = read_start_time()
+    current_schedule = read_schedule()
+    print(f"Время сервера. Пример 08:55 или 08:55-09:07. default возвращает {DEFAULT_START_WINDOW}.")
     while True:
-        choice = input(
-            f"Время автозапуска по времени сервера [{current_time or DEFAULT_START_WINDOW}] "
-            "(ЧЧ:ММ, Enter — оставить, default — исходный интервал): "
-        ).strip()
+        choice = input(f"Автозапуск [{format_schedule(current_schedule)}], Enter — оставить: ").strip()
         try:
-            start_time = parse_start_time(choice) if choice else current_time
+            schedule = parse_schedule(choice) if choice else current_schedule
         except ValueError as exc:
             print(exc)
             continue
         break
     write_config(config)
-    if start_time != current_time:
-        save_start_time(start_time)
+    if schedule != current_schedule:
+        save_schedule(schedule)
     print(f"Настройки сохранены в {ENV_PATH}.")
-    print(f"Время автозапуска: {start_time or DEFAULT_START_WINDOW} по времени сервера.")
+    print(f"Время автозапуска: {format_schedule(schedule)} по времени сервера.")
 
 
 def open_imap(config):
@@ -554,7 +579,8 @@ def main():
     if args in ([], ["help"], ["--help"]):
         print(
             "farmbazis-ctl config          — настроить WebClient, почту и время автозапуска\n"
-            "farmbazis-ctl set-time ЧЧ:ММ  — задать время по серверу (default возвращает исходный интервал)\n"
+            "farmbazis-ctl set-time 08:55 или 08:55-09:07 — задать время или интервал по серверу\n"
+            "farmbazis-ctl set-time default — вернуть интервал 08:15–08:50\n"
             "farmbazis-ctl calendar [ГГГГ-ММ-ДД] — проверить день по календарю\n"
             "farmbazis-ctl test-imap       — проверить подключение к INBOX\n"
             "farmbazis-ctl run-now         — запустить один вход через systemd\n"
@@ -578,6 +604,12 @@ def main():
         print(f"{day:%d.%m.%Y} — {day_type} по календарю автозапуска")
         return
     if args == ["status"]:
+        try:
+            schedule = read_schedule()
+        except PermissionError:
+            print("Время автозапуска можно посмотреть через sudo farmbazis-ctl status.", flush=True)
+        else:
+            print(f"Время автозапуска: {format_schedule(schedule)} по времени сервера.", flush=True)
         subprocess.run(["systemctl", "list-timers", "--all", "--no-pager", TIMER], check=True)
         subprocess.run(["journalctl", "--unit", SCHEDULED, "--unit", SERVICE, "--no-pager", "-n", "15"], check=True)
         return
@@ -603,11 +635,11 @@ def main():
         subprocess.run(["systemctl", "enable", TIMER], check=True)
         subprocess.run(["systemctl", "restart", TIMER], check=True)
     elif args[:1] == ["set-time"] and len(args) == 2:
-        start_time = parse_start_time(args[1])
-        save_start_time(start_time)
+        schedule = parse_schedule(args[1].strip())
+        save_schedule(schedule)
         subprocess.run(["systemctl", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "try-restart", TIMER], check=True)
-        print(f"Время автозапуска: {start_time or DEFAULT_START_WINDOW} по времени сервера.")
+        print(f"Время автозапуска: {format_schedule(schedule)} по времени сервера.")
     elif args == ["test-imap"]:
         with open_imap(read_config()):
             print("IMAP OK. Папка INBOX доступна.")
@@ -811,13 +843,14 @@ exec /usr/bin/python3 /opt/farmbazis/current/farmbazis.py "$@"
 CTL
 install -D -m 0755 "$stage/farmbazis-ctl" /usr/local/bin/farmbazis-ctl
 mv -Tf -- "$stage/current" "$APP_DIR/current"
-systemctl daemon-reload
 
 if "$enable_timer" && python3 "$APP_DIR/current/farmbazis.py" --check-config; then
     systemctl --no-reload enable "$TIMER_NAME"
+    systemctl daemon-reload
     systemctl restart "$TIMER_NAME"
     printf 'Готово. Расписание включено. Проверка: sudo farmbazis-ctl test-imap\n'
 else
+    systemctl daemon-reload
     if systemctl is-active --quiet "$TIMER_NAME" || systemctl is-enabled --quiet "$TIMER_NAME" 2>/dev/null; then
         systemctl disable --now "$TIMER_NAME"
     fi
