@@ -1,83 +1,58 @@
-# install_wc
-Автомат коннекта в веб
+# Автовход в FarmBazis WebClient
 
-VDS/VPS OC Debian 12, Debian 13 (проверено), Ubuntu
+Установщик разворачивает WebClient на Linux-сервере без графического рабочего стола. Служба открывает клиент через Xvfb, получает код подтверждения через IMAP и закрывает клиент через 15–25 секунд после ввода кода. Исходный сценарий проверен с почтой Rambler.
 
-1. **Запустите установщик:**
+## Требования
+
+- Debian 13 или Ubuntu 24.04 с работающим systemd и пакетами Java 21 и OpenJFX в apt. В Ubuntu пакет OpenJFX находится в репозитории Universe.
+- Для Debian 12 с отдельно установленной Java 21 передайте её путь командой `sudo env JAVA_BIN=/путь/к/bin/java bash install_farmbazis.sh`.
+- Git для клонирования, доступ к GitHub, репозиториям apt, `office.farmbazis.ru`, Maven Central и вашему IMAP-серверу.
+
+## Установка
+
 ```bash
-bash /root/install_farmbazis.sh
-
+git clone --branch main https://github.com/destroxzz/install_wc.git
+cd install_wc
+sudo bash install_farmbazis.sh
 ```
 
+Установщик предложит настроить WebClient и почту. Введите телефон или логин WebClient, пароль, адрес почты и пароль приложения для IMAP. На новой машине эти поля пустые, ввод паролей скрыт. Для Rambler оставьте `imap.rambler.ru` и порт `993`. Включите доступ по IMAP и создайте пароль приложения в настройках почты, если он ещё не выпущен.
 
-*Проверка:* В конце выводится `Готово!` и `Скачано JAR из JNLP: ... (основной: /opt/farmbazis/jars/WebClient.jar)`.
-2. **Укажите логин/пароль веб-клиента и почту/пароль приложения IMAP:**
+При установке без вопросов используйте `sudo bash install_farmbazis.sh --no-config`. Чтобы ввести или изменить данные позже и включить расписание, выполните `sudo farmbazis-ctl config`. Параметры хранятся на сервере в `/etc/farmbazis.env` с правами `0600`.
+
+## Проверка и управление
+
 ```bash
-farmbazis-ctl config
-
+sudo farmbazis-ctl test-imap
+sudo farmbazis-ctl run-now
+sudo farmbazis-ctl status
 ```
 
+`test-imap` проверяет подключение и доступ к папке INBOX. `run-now` запускает один сеанс через systemd. Этапы запуска видны в журнале.
 
-*Проверка:* Скрипт сохранит значения в `/etc/farmbazis.env` и перезапустит службу.
-3. **Проверьте почту и тестовый запуск:**
 ```bash
-farmbazis-ctl test-imap
-farmbazis-ctl run-now
-
+sudo journalctl -u farmbazis-autologin.service -n 50 --no-pager
 ```
 
+Автозапуск работает по будням с 08:15 до 08:50 по времени сервера. Для остановки расписания используйте `sudo systemctl disable --now farmbazis-autologin.timer`. Для включения используйте `sudo systemctl enable --now farmbazis-autologin.timer`.
 
-*Проверка:* `test-imap` выведет `IMAP OK`, а `run-now` пройдёт оба шага авторизации, введёт код из письма и закроет клиент через 15–25 секунд.
+## Обновление
 
-Если при разборе `WebClient.jnlp` на новом сервере окажется, что главный JAR называется иначе или лежит в другом теге — покажите вывод `cat /opt/farmbazis/WebClient.jnlp`, сразу поправим разбор в установщике.
+Выполните из каталога репозитория.
 
+```bash
+git pull --ff-only origin main
+sudo bash install_farmbazis.sh --no-config
+```
 
-/////////////////////////////////////
+Установщик использует существующие настройки и сохраняет состояние расписания. Он сначала скачивает и проверяет новый набор JAR, затем переключает `/opt/farmbazis/current` на новый выпуск. Если загрузка прервётся, служба продолжит использовать текущий выпуск. Данные нового сеанса клиента хранятся в `/var/lib/farmbazis`.
 
-Стек:
+## Если установка прервалась
 
-Установщик ставит минимальный набор для запуска JavaFX-клиента без монитора и автоматического чтения 5-значных кодов из почты.
-
-Java и интерфейс: openjdk-21-jre и openjfx для запуска Java-клиента и его окон
-
-Виртуальный экран и клики: xvfb (виртуальный дисплей :99), xdotool (нажатия клавиш и клики), x11-utils и imagemagick (проверка окна и скриншоты при отладке)
-
-Сеть и утилиты: curl, ca-certificates и python3 (из стандартной библиотеки python3 используются imaplib, email и re)
-
-Библиотеки JAXB: jaxb-api, jaxb-runtime, istack-commons-runtime и jakarta.activation — кладутся в /opt/farmbazis/jars/lib/, чтобы клиент не падал на Java 21 при формировании кода авторизации
-
-Клиент FarmBazis: скачивается из WebClient.jnlp в /opt/farmbazis/jars/ (основной WebClient.jar и зависимости)
-
-Скрипты и служба: /opt/farmbazis/farmbazis_autologin.py (логика входа, почты и буднего расписания), /usr/local/bin/farmbazis-ctl (смена логина, пароля и почты), /etc/farmbazis.env (конфиг с правами 600) и systemd-сервис farmbazis-autologin.service
-
-Почта:
-
-Проверено на почте rambler.ru
-Но в самой почте в личном кабинете в разедел Настройки - Безопасность, включить "Доступ к почтовому ящику с помощью почтовых клиентов", сгенерировать пароль и сохранить его, он нужен для алгоритма, который будет ходить на почту и забирать пароль авторизации. Основной пароль использовать не надо.
-
-IMAP
-Сервер imap.rambler.ru
-порт 993
-Пароль приложений из ЛК рамблер.
-
-Можно использовать и другую почту, но без двойной аутентификации и всяких подтверждений в приложении, mail не подойдет в этом плане, Gmail скорее всего тоже.
-
-//////////////////////////////////////
-
-Удаление
-
-systemctl stop farmbazis-autologin.service 2>/dev/null || true
-systemctl disable farmbazis-autologin.service 2>/dev/null || true
-pkill -f "ru.farmnet.webclient.WebClient" 2>/dev/null || true
-pkill -f "farmbazis_autologin.py" 2>/dev/null || true
-
-rm -rf /opt/farmbazis
-rm -f /etc/systemd/system/farmbazis-autologin.service
-rm -f /usr/local/bin/farmbazis-ctl
-rm -f /etc/farmbazis.env
-rm -f /tmp/webclient_autologin.log /tmp/after_enter.png /tmp/step2_after_email.png
-systemctl daemon-reload
-
-Проверка 
-
-ls -la /opt/farmbazis /etc/farmbazis.env /usr/local/bin/farmbazis-ctl 2>/dev/null ничего не выводит — старые файлы удалены.
+| Этап | Что проверить |
+| --- | --- |
+| GitHub | `git ls-remote https://github.com/destroxzz/install_wc.git refs/heads/main` должен вернуть хеш ветки. При ошибке DNS или TLS проверьте сеть и системные сертификаты на сервере. |
+| Пакеты apt | При отсутствии `openjdk-21-jre` укажите путь к установленной Java 21 через `JAVA_BIN`. При отсутствии `openjfx` проверьте источники apt. |
+| JNLP и JAR | Из каталога клона запустите `bash install_farmbazis.sh --check-downloads`. Команда проверит загрузки с FarmBazis и Maven Central. Для неё достаточно Python 3 и системных сертификатов. |
+| Почта | Запустите `sudo farmbazis-ctl test-imap`. Проверьте адрес почты, пароль приложения, доступ по IMAP и получение письма с кодом. |
+| Служба | Откройте журнал командой выше. Если окно «Авторизация» не найдено, начните с строки ошибки Java или Xvfb. |

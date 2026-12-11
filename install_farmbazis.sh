@@ -1,585 +1,664 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+umask 022
 
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "Запустите установщик от root (sudo bash /root/install_farmbazis.sh)"
-  exit 1
-fi
-
+APP_DIR=/opt/farmbazis
+ENV_FILE=/etc/farmbazis.env
+SERVICE_NAME=farmbazis-autologin.service
+TIMER_NAME=farmbazis-autologin.timer
+SYSTEMD_DIR=/etc/systemd/system
+RUN_USER=farmbazis
+JFX_PATH=/usr/share/openjfx/lib
+JFX_MODULES=javafx.controls,javafx.fxml,javafx.web,javafx.swing,javafx.graphics
+MAIN_CLASS=ru.farmnet.webclient.WebClient
 JNLP_URL="${JNLP_URL:-https://office.farmbazis.ru/WebClient/WebClient.jnlp}"
-APP_DIR="/opt/farmbazis"
-JARS_DIR="${APP_DIR}/jars"
-LIB_DIR="${JARS_DIR}/lib"
-JNLP_FILE="${APP_DIR}/WebClient.jnlp"
-ENV_FILE="/etc/farmbazis.env"
-SERVICE_FILE="/etc/systemd/system/farmbazis-autologin.service"
-SCRIPT_PATH="${APP_DIR}/farmbazis_autologin.py"
-CLI_PATH="/usr/local/bin/farmbazis-ctl"
 
-echo "[1/6] Установка системных пакетов, Java 21 и JavaFX..."
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq xvfb xdotool x11-utils imagemagick curl ca-certificates python3 openjdk-21-jre openjfx
+usage() {
+    cat <<'USAGE'
+Использование
+  sudo bash install_farmbazis.sh               Установить или обновить и спросить настройки
+  sudo bash install_farmbazis.sh --no-config   Установить или обновить без вопросов
+  bash install_farmbazis.sh --check-downloads   Проверить загрузку JNLP, JAR и JAXB без установки
 
-mkdir -p "${LIB_DIR}" "${APP_DIR}/client"
-
-echo "[2/6] Загрузка ${JNLP_URL} и извлечение JAR-файлов..."
-curl -fsSL "${JNLP_URL}" -o "${JNLP_FILE}"
-
-python3 - "${JNLP_FILE}" "${JNLP_URL}" "${JARS_DIR}" "${LIB_DIR}" <<'PYEOF'
-from pathlib import Path
-import re
-import subprocess
-import sys
-from urllib.parse import urljoin
-import xml.etree.ElementTree as ET
-
-jnlp_path = Path(sys.argv[1])
-jnlp_url = sys.argv[2]
-jars_dir = Path(sys.argv[3])
-lib_dir = Path(sys.argv[4])
-
-raw_xml = jnlp_path.read_text(encoding="utf-8", errors="replace")
-root = ET.fromstring(raw_xml)
-codebase = root.attrib.get("codebase") or jnlp_url.rsplit("/", 1)[0] + "/"
-if not codebase.endswith("/"):
-    codebase += "/"
-
-jar_entries = []
-for elem in root.iter():
-    if elem.tag.endswith("jar"):
-        href = elem.attrib.get("href", "").strip()
-        if href:
-            main_attr = elem.attrib.get("main", "").strip().lower() in ("true", "yes", "1")
-            jar_entries.append((href, main_attr))
-
-if not jar_entries:
-    raise RuntimeError("В WebClient.jnlp не найдено ни одного тега <jar href=...>")
-
-downloaded = []
-main_jar_path = jars_dir / "WebClient.jar"
-
-for idx, (href, is_main) in enumerate(jar_entries):
-    full_url = urljoin(codebase, href)
-    clean_name = Path(href.split("?", 1)[0]).name
-    if not clean_name.endswith(".jar"):
-        clean_name = f"lib_{idx}.jar"
-
-    if is_main or "webclient" in clean_name.lower() and idx == 0:
-        target = main_jar_path
-    else:
-        target = lib_dir / clean_name
-
-    subprocess.run(["curl", "-fsSL", full_url, "-o", str(target)], check=True)
-    downloaded.append(target)
-
-if not main_jar_path.exists():
-    first_lib = sorted(lib_dir.glob("*.jar"))
-    if first_lib:
-        main_jar_path.write_bytes(first_lib[0].read_bytes())
-
-print(f"Скачано JAR из JNLP: {len(downloaded)} (основной: {main_jar_path})")
-PYEOF
-
-echo "[3/6] Загрузка библиотек JAXB для совместимости с Java 21..."
-download_jar() {
-  local url="$1"
-  local out="${LIB_DIR}/$2"
-  if [[ ! -s "${out}" ]]; then
-    curl -fsSL "${url}" -o "${out}"
-  fi
+JAVA_BIN  Абсолютный путь к Java 21, если она установлена отдельно
+JNLP_URL  HTTPS-адрес файла WebClient.jnlp, если нужен другой сервер
+USAGE
 }
 
-download_jar "https://repo1.maven.org/maven2/javax/xml/bind/jaxb-api/2.3.1/jaxb-api-2.3.1.jar" "jaxb-api-2.3.1.jar"
-download_jar "https://repo1.maven.org/maven2/org/glassfish/jaxb/jaxb-runtime/2.3.9/jaxb-runtime-2.3.9.jar" "jaxb-runtime-2.3.9.jar"
-download_jar "https://repo1.maven.org/maven2/com/sun/istack/istack-commons-runtime/3.0.12/istack-commons-runtime-3.0.12.jar" "istack-commons-runtime-3.0.12.jar"
-download_jar "https://repo1.maven.org/maven2/com/sun/activation/jakarta.activation/1.2.2/jakarta.activation-1.2.2.jar" "jakarta.activation-1.2.2.jar"
+fail() {
+    printf 'Ошибка: %s\n' "$*" >&2
+    exit 1
+}
 
-echo "[4/6] Создание скрипта автологина ${SCRIPT_PATH}..."
-cat <<'PYEOF' > "${SCRIPT_PATH}"
-#!/usr/bin/env python3
-import email
-from email.header import decode_header
-import imaplib
-import os
-import random
-import re
-import subprocess
+stage=
+step=подготовка
+trap 'printf "Сбой на этапе «%s», строка %s, код %s.\n" "$step" "$LINENO" "$?" >&2' ERR
+trap 'if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
+
+download_release() {
+    python3 - "$1" "$JNLP_URL" "$MAIN_CLASS" <<'DOWNLOAD_PY'
+import http.client
+from pathlib import Path, PurePosixPath
+import platform
+import shutil
+import ssl
 import sys
 import time
-from datetime import datetime, timedelta
-from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+import xml.etree.ElementTree as ET
+import zipfile
 
-DISPLAY = ":99"
-BASE_HOUR = 8
-BASE_MINUTE = 30
-JITTER_MIN_MINUTES = -15
-JITTER_MAX_MINUTES = 20
 
-JAVA_BIN = "java"
-JFX_MODULE_PATH = "/usr/share/openjfx/lib"
-JFX_MODULES = "javafx.controls,javafx.fxml,javafx.web,javafx.swing,javafx.graphics"
-CLASSPATH = (
-    "/opt/farmbazis/jars/WebClient.jar:"
-    "/opt/farmbazis/jars/lib/*:"
-    "/opt/farmbazis/jars/lib/jaxb-api-2.3.1.jar:"
-    "/opt/farmbazis/jars/lib/jaxb-runtime-2.3.9.jar:"
-    "/opt/farmbazis/jars/lib/istack-commons-runtime-3.0.12.jar:"
-    "/opt/farmbazis/jars/lib/jakarta.activation-1.2.2.jar"
+MAVEN = "https://repo.maven.apache.org/maven2/"
+JAXB = (
+    "jakarta/xml/bind/jakarta.xml.bind-api/2.3.3/jakarta.xml.bind-api-2.3.3.jar",
+    "org/glassfish/jaxb/jaxb-runtime/2.3.9/jaxb-runtime-2.3.9.jar",
+    "org/glassfish/jaxb/txw2/2.3.9/txw2-2.3.9.jar",
+    "com/sun/istack/istack-commons-runtime/3.0.12/istack-commons-runtime-3.0.12.jar",
+    "com/sun/activation/jakarta.activation/1.2.2/jakarta.activation-1.2.2.jar",
 )
-MAIN_CLASS = "ru.farmnet.webclient.WebClient"
-LOG_FILE = "/tmp/webclient_autologin.log"
-
-USER_DX, USER_DY = 260, 36
-PASS_DX, PASS_DY = 260, 75
-
-POST_LOGIN_WAIT_MIN = 15
-POST_LOGIN_WAIT_MAX = 25
-SENDER_FILTER = "reports@farmbazis.ru"
+RETRY_HTTP = {408, 429, 500, 502, 503, 504}
 
 
-def load_env_file(path: str = "/etc/farmbazis.env") -> dict[str, str]:
-    data: dict[str, str] = {}
-    p = Path(path)
-    if not p.exists():
-        return data
-    for raw_line in p.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        data[k] = v
-    return data
-
-
-CFG = load_env_file()
-FB_USER = os.getenv("FB_USER") or CFG.get("FB_USER", "")
-FB_PASS = os.getenv("FB_PASS") or CFG.get("FB_PASS", "")
-IMAP_HOST = os.getenv("IMAP_HOST") or CFG.get("IMAP_HOST", "imap.rambler.ru")
-IMAP_PORT = int(os.getenv("IMAP_PORT") or CFG.get("IMAP_PORT", "993"))
-IMAP_USER = os.getenv("IMAP_USER") or CFG.get("IMAP_USER", "")
-IMAP_PASS = os.getenv("IMAP_PASS") or CFG.get("IMAP_PASS", "")
-
-
-def log(msg: str):
-    print(f"[{datetime.now():%F %T}] {msg}", flush=True)
-
-
-def x_env():
-    env = os.environ.copy()
-    env["DISPLAY"] = DISPLAY
-    return env
-
-
-def ensure_xvfb():
-    env = x_env()
-    chk = subprocess.run(["xdpyinfo"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if chk.returncode != 0:
-        subprocess.Popen(
-            ["Xvfb", DISPLAY, "-screen", "0", "1280x720x24"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        time.sleep(1.5)
-
-
-def start_webclient() -> subprocess.Popen:
-    cmd = [
-        JAVA_BIN,
-        "--module-path", JFX_MODULE_PATH,
-        "--add-modules", JFX_MODULES,
-        "-Xmx1G",
-        "-cp", CLASSPATH,
-        MAIN_CLASS,
-    ]
-    log_f = open(LOG_FILE, "ab")
-    return subprocess.Popen(cmd, cwd="/opt/farmbazis", env=x_env(), stdout=log_f, stderr=log_f)
-
-
-def stop_webclient(proc: subprocess.Popen | None):
-    if proc is not None and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=3)
-    subprocess.run(["pkill", "-f", MAIN_CLASS], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def xdo(*args):
-    subprocess.run(["xdotool", *args], env=x_env(), check=True)
-
-
-def get_auth_geometry() -> tuple[str, int, int, int, int] | None:
-    res = subprocess.run(
-        ["xdotool", "search", "--onlyvisible", "--name", "Авторизация"],
-        env=x_env(),
-        capture_output=True,
-        text=True,
-    )
-    ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    if not ids:
-        return None
-    win_id = ids[-1]
-    geom = subprocess.run(
-        ["xdotool", "getwindowgeometry", win_id],
-        env=x_env(),
-        capture_output=True,
-        text=True,
-    ).stdout
-    m_pos = re.search(r"Position:\s*(\d+),(\d+)", geom)
-    m_geo = re.search(r"Geometry:\s*(\d+)x(\d+)", geom)
-    wx = int(m_pos.group(1)) if m_pos else 450
-    wy = int(m_pos.group(2)) if m_pos else 302
-    ww = int(m_geo.group(1)) if m_geo else 381
-    wh = int(m_geo.group(2)) if m_geo else 116
-    return win_id, wx, wy, ww, wh
-
-
-def wait_auth_window(timeout: int = 40) -> tuple[str, int, int, int, int]:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        info = get_auth_geometry()
-        if info:
-            return info
-        time.sleep(0.5)
-    raise TimeoutError("Окно 'Авторизация' не появилось")
-
-
-def wait_expanded_auth(
-    initial_h: int,
-    fallback_info: tuple[str, int, int, int, int],
-    timeout: int = 12,
-) -> tuple[str, int, int, int, int]:
-    deadline = time.time() + timeout
-    last_info = fallback_info
-    while time.time() < deadline:
-        info = get_auth_geometry()
-        if info:
-            last_info = info
-            if info[4] > initial_h + 10:
-                return info
-        time.sleep(0.3)
-    return last_info
-
-
-def fetch_confirm_code(since_ts: float, timeout: int = 90) -> str:
-    if not (IMAP_HOST and IMAP_USER and IMAP_PASS):
-        raise ValueError("Не заданы IMAP_HOST / IMAP_USER / IMAP_PASS")
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
-        try:
-            imap.login(IMAP_USER, IMAP_PASS)
-            imap.select("INBOX")
-            status, data = imap.search(None, f'(HEADER FROM "{SENDER_FILTER}")')
-            if status == "OK" and data and data[0]:
-                for mid in reversed(data[0].split()[-15:]):
-                    st, msg_data = imap.fetch(mid, "(RFC822)")
-                    if st != "OK" or not msg_data:
-                        continue
-                    raw = msg_data[0][1]
-                    msg = email.message_from_bytes(raw)
-
-                    subj_parts = decode_header(msg.get("Subject", ""))
-                    subject = "".join(
-                        part.decode(enc or "utf-8", errors="replace") if isinstance(part, bytes) else part
-                        for part, enc in subj_parts
-                    )
-                    m = re.search(r"Код подтверждения\s+(\d{5})", subject)
-                    if not m:
-                        continue
-
-                    date_hdr = msg.get("Date")
-                    if date_hdr:
-                        try:
-                            dt = email.utils.parsedate_to_datetime(date_hdr)
-                            if dt.timestamp() + 10 < since_ts:
-                                continue
-                        except Exception:
-                            pass
-
-                    return m.group(1)
-        finally:
-            try:
-                imap.logout()
-            except Exception:
-                pass
-        time.sleep(3)
-
-    raise TimeoutError("5-значный код подтверждения по IMAP не получен")
-
-
-def run_login_once():
-    if not FB_PASS:
-        raise ValueError("Не задан пароль FB_PASS")
-
-    ensure_xvfb()
-    stop_webclient(None)
-    proc = start_webclient()
-
+def https_url(url):
     try:
-        win_id, wx, wy, ww, wh = wait_auth_window(timeout=40)
-        log(f"Шаг 1: Окно 'Авторизация' найдено (ID={win_id}, pos={wx},{wy}, size={ww}x{wh})")
-        xdo("windowfocus", "--sync", win_id)
-        time.sleep(0.2)
-
-        if FB_USER:
-            xdo("mousemove", str(wx + USER_DX), str(wy + USER_DY), "click", "1")
-            time.sleep(0.15)
-            xdo("key", "ctrl+a", "BackSpace")
-            xdo("type", "--delay", "35", FB_USER)
-            time.sleep(0.2)
-
-        xdo("mousemove", str(wx + PASS_DX), str(wy + PASS_DY), "click", "1")
-        time.sleep(0.15)
-        xdo("key", "ctrl+a", "BackSpace")
-        xdo("type", "--delay", "35", FB_PASS)
-        time.sleep(0.2)
-
-        xdo("mousemove", str(wx + PASS_DX), str(wy + PASS_DY), "click", "1")
-        time.sleep(0.15)
-        xdo("key", "Return")
-        log("Нажат Return после ввода пароля, ждем форму выбора E-Mail / Android...")
-
-        win_id2, wx2, wy2, ww2, wh2 = wait_expanded_auth(wh, (win_id, wx, wy, ww, wh), timeout=10)
-        log(f"Шаг 2: Окно авторизации готово (ID={win_id2}, pos={wx2},{wy2}, size={ww2}x{wh2})")
-        xdo("windowfocus", "--sync", win_id2)
-        time.sleep(0.2)
-
-        email_dx = int(os.getenv("FB_EMAIL_DX") or CFG.get("FB_EMAIL_DX") or str(int(ww2 * 0.36)))
-        email_dy = int(os.getenv("FB_EMAIL_DY") or CFG.get("FB_EMAIL_DY") or str(int(wh2 * 0.72)))
-        code_dx = int(os.getenv("FB_CODE_DX") or CFG.get("FB_CODE_DX") or str(int(ww2 * 0.65)))
-        code_dy = int(os.getenv("FB_CODE_DY") or CFG.get("FB_CODE_DY") or str(int(wh2 * 0.56)))
-
-        req_ts = time.time()
-        xdo("mousemove", str(wx2 + email_dx), str(wy2 + email_dy), "click", "1")
-        log(f"Клик по кнопке E-Mail ({wx2 + email_dx}, {wy2 + email_dy}), ожидаем письмо...")
-
-        subprocess.run(
-            ["import", "-window", "root", "/tmp/step2_after_email.png"],
-            env=x_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        code = fetch_confirm_code(req_ts, timeout=90)
-        log(f"Получен код подтверждения: {code}")
-
-        time.sleep(0.3)
-        xdo("mousemove", str(wx2 + code_dx), str(wy2 + code_dy), "click", "1")
-        time.sleep(0.15)
-        xdo("type", "--delay", "40", code)
-        xdo("key", "Return")
-
-        wait_sec = random.uniform(POST_LOGIN_WAIT_MIN, POST_LOGIN_WAIT_MAX)
-        log(f"Код введен ({wx2 + code_dx}, {wy2 + code_dy}). Ждем {wait_sec:.1f} с и закрываем клиент...")
-        time.sleep(wait_sec)
-    finally:
-        stop_webclient(proc)
-        log("Клиент закрыт")
+        parts = urlsplit(url)
+        if parts.scheme == "https" and parts.hostname and parts.username is None:
+            return parts
+    except ValueError:
+        pass
+    raise ValueError("JNLP, библиотеки и перенаправления должны использовать HTTPS без логина в URL")
 
 
-def next_weekday_target() -> datetime:
-    now = datetime.now()
-    for day_offset in range(0, 8):
-        base = (now + timedelta(days=day_offset)).replace(
-            hour=BASE_HOUR, minute=BASE_MINUTE, second=0, microsecond=0
-        )
-        if base.weekday() < 5:
-            jitter = random.randint(JITTER_MIN_MINUTES, JITTER_MAX_MINUTES)
-            candidate = base + timedelta(minutes=jitter)
-            if candidate > now:
-                return candidate
-    raise RuntimeError("Не удалось подобрать следующее время запуска")
+class HTTPSRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def scheduler_loop():
-    while True:
-        target = next_weekday_target()
-        delay = (target - datetime.now()).total_seconds()
-        log(f"Следующий вход запланирован на {target:%F %T} (через {delay:.0f} с)")
-        if delay > 0:
-            time.sleep(delay)
-
+def download(opener, url, target):
+    parts = https_url(url)
+    label = f"{target.name} ({parts.hostname})"
+    for attempt in range(1, 4):
         try:
-            run_login_once()
-            log("Разовый вход успешно выполнен")
-        except Exception as exc:
-            log(f"Ошибка при выполнении входа: {exc}")
-
-        time.sleep(70)
-
-
-if __name__ == "__main__":
-    if "--now" in sys.argv:
-        run_login_once()
-    else:
-        scheduler_loop()
-PYEOF
-chmod +x "${SCRIPT_PATH}"
-
-echo "[5/6] Создание утилиты управления ${CLI_PATH}..."
-cat <<'CTLEOF' > "${CLI_PATH}"
-#!/usr/bin/env python3
-import getpass
-import imaplib
-from pathlib import Path
-import subprocess
-import sys
-
-ENV_PATH = Path("/etc/farmbazis.env")
-SERVICE_NAME = "farmbazis-autologin.service"
-SCRIPT_PATH = "/opt/farmbazis/farmbazis_autologin.py"
+            request = Request(url, headers={"User-Agent": "FarmBazis-installer/1"})
+            with opener.open(request, timeout=20) as response, target.open("wb") as file:
+                if response.status != 200:
+                    raise RuntimeError(f"{label}: неожиданный HTTP {response.status}")
+                shutil.copyfileobj(response, file, length=1024 * 128)
+                size = response.headers.get("Content-Length")
+                if size is not None and file.tell() != int(size):
+                    raise http.client.IncompleteRead(b"", int(size) - file.tell())
+                return response.geturl()
+        except HTTPError as exc:
+            exc.close()
+            reason = f"HTTP {exc.code}"
+            if exc.code not in RETRY_HTTP:
+                raise RuntimeError(f"{label}: {reason}") from None
+        except (URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+            cause = getattr(exc, "reason", exc)
+            if isinstance(cause, ssl.SSLCertVerificationError):
+                raise RuntimeError(f"{label}: TLS, {cause.verify_message}") from None
+            reason = str(cause)
+        if attempt < 3:
+            print(f"{label}: {reason}. Повтор загрузки {attempt}/2.", file=sys.stderr)
+            time.sleep(attempt)
+    raise RuntimeError(f"{label}: {reason}")
 
 
-def read_env() -> dict[str, str]:
-    data: dict[str, str] = {}
-    if not ENV_PATH.exists():
-        return data
-    for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        data[k] = v
-    return data
-
-
-def write_env(data: dict[str, str]):
-    lines = [f"{k}={v}" for k, v in data.items()]
-    ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    ENV_PATH.chmod(0o600)
-
-
-def restart_service():
-    subprocess.run(["systemctl", "daemon-reload"], check=False)
-    subprocess.run(["systemctl", "restart", SERVICE_NAME], check=True)
-    print(f"Сервис {SERVICE_NAME} перезапущен.")
-
-
-def configure_interactive():
-    cur = read_env()
-    print("=== Настройка логина, пароля веб-клиента и почты (IMAP) ===")
-    fb_user = input(f"Логин веб-клиента [{cur.get('FB_USER', '')}]: ").strip()
-    if fb_user:
-        cur["FB_USER"] = fb_user
-    elif "FB_USER" not in cur:
-        cur["FB_USER"] = ""
-
-    fb_pass = getpass.getpass("Пароль веб-клиента (Enter — оставить текущий): ")
-    if fb_pass:
-        cur["FB_PASS"] = fb_pass
-
-    imap_host = input(f"IMAP сервер [{cur.get('IMAP_HOST', 'imap.rambler.ru')}]: ").strip()
-    cur["IMAP_HOST"] = imap_host or cur.get("IMAP_HOST", "imap.rambler.ru")
-
-    imap_port = input(f"IMAP порт [{cur.get('IMAP_PORT', '993')}]: ").strip()
-    cur["IMAP_PORT"] = imap_port or cur.get("IMAP_PORT", "993")
-
-    imap_user = input(f"Почта (логин IMAP) [{cur.get('IMAP_USER', '')}]: ").strip()
-    if imap_user:
-        cur["IMAP_USER"] = imap_user
-
-    imap_pass = getpass.getpass("Пароль / пароль приложения почты (Enter — оставить текущий): ")
-    if imap_pass:
-        cur["IMAP_PASS"] = imap_pass
-
-    write_env(cur)
-    print("Сохранено в /etc/farmbazis.env")
-    restart_service()
-
-
-def test_imap():
-    cfg = read_env()
-    host = cfg.get("IMAP_HOST", "imap.rambler.ru")
-    port = int(cfg.get("IMAP_PORT", "993"))
-    user = cfg.get("IMAP_USER", "")
-    pwd = cfg.get("IMAP_PASS", "")
-    m = imaplib.IMAP4_SSL(host, port)
+def check_jar(path, main_class=None):
     try:
-        m.login(user, pwd)
-        status, count = m.select("INBOX")
-        print(f"IMAP OK ({host}:{port}, {user}): {status}, писем в INBOX: {count[0].decode()}")
-    finally:
-        try:
-            m.logout()
-        except Exception:
-            pass
+        with zipfile.ZipFile(path) as jar:
+            if not jar.namelist():
+                raise RuntimeError(f"{path.name}: пустой JAR")
+            if jar.testzip() is not None:
+                raise RuntimeError(f"{path.name}: повреждённый JAR")
+            if main_class and main_class not in jar.namelist():
+                raise RuntimeError(f"{path.name}: не найден класс запуска WebClient")
+    except (zipfile.BadZipFile, NotImplementedError):
+        raise RuntimeError(f"{path.name}: ожидался JAR, сервер прислал другой файл") from None
+
+
+def listed_jars(jnlp, effective_url):
+    try:
+        root = ET.parse(jnlp).getroot()
+    except ET.ParseError:
+        raise RuntimeError("Вместо WebClient.jnlp сервер вернул содержимое, которое не является XML JNLP") from None
+    if root.tag.rsplit("}", 1)[-1] != "jnlp":
+        raise RuntimeError("Ожидался файл JNLP. Проверьте адрес и переадресацию на страницу входа")
+
+    codebase = root.get("codebase", "").strip()
+    base_url = urljoin(effective_url, codebase.rstrip("/") + "/" if codebase else ".")
+    https_url(base_url)
+    machine = platform.machine().lower()
+    architectures = {
+        "x86_64": {"x86_64", "amd64"},
+        "amd64": {"x86_64", "amd64"},
+        "aarch64": {"aarch64", "arm64"},
+        "arm64": {"aarch64", "arm64"},
+    }.get(machine, {machine})
+    entries = {}
+    main_urls = set()
+    for resources in root.findall("{*}resources"):
+        systems = resources.get("os", "").lower().split()
+        variants = resources.get("arch", "").lower().split()
+        if (systems and "linux" not in systems) or (variants and not architectures.intersection(variants)):
+            continue
+        for jar in resources.findall("{*}jar"):
+            href = jar.get("href", "").strip()
+            if not href:
+                raise RuntimeError("В JNLP найден <jar> без адреса href")
+            url = urljoin(base_url, href)
+            name = PurePosixPath(https_url(url).path).name
+            if not name.lower().endswith(".jar"):
+                raise RuntimeError("В JNLP найден ресурс без имени файла .jar")
+            if name in entries and entries[name] != url:
+                raise RuntimeError(f"В JNLP несколько разных адресов для {name}")
+            entries[name] = url
+            if jar.get("main", "").lower() == "true" or name.lower() == "webclient.jar":
+                main_urls.add(url)
+
+    if len(main_urls) != 1:
+        raise RuntimeError("В JNLP должен быть один основной WebClient.jar или JAR с main=\"true\"")
+    return entries, main_urls.pop()
 
 
 def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
-    if cmd in ("config", "set", "creds"):
-        configure_interactive()
-    elif cmd == "test-imap":
-        test_imap()
-    elif cmd == "run-now":
-        subprocess.run(["python3", SCRIPT_PATH, "--now"], check=True)
-    elif cmd == "status":
-        subprocess.run(["systemctl", "status", SERVICE_NAME, "--no-pager", "-n", "10"], check=False)
-    elif cmd == "restart":
-        restart_service()
-    else:
-        print(
-            "Использование:\n"
-            "  farmbazis-ctl config     — сменить логин/пароль клиента и почту/пароль IMAP\n"
-            "  farmbazis-ctl test-imap  — проверить вход в почтовый ящик по IMAP\n"
-            "  farmbazis-ctl run-now    — выполнить тестовый вход прямо сейчас\n"
-            "  farmbazis-ctl status     — посмотреть статус службы и следующее время входа\n"
-            "  farmbazis-ctl restart    — перезапустить фоновую службу"
-        )
+    release, url, main_class = sys.argv[1:]
+    release = Path(release)
+    jars = release / "jars"
+    (jars / "lib").mkdir(parents=True)
+    (jars / "compat").mkdir()
+    opener = build_opener(HTTPSRedirects())
+    jnlp = release / "WebClient.jnlp"
+    print("Скачиваю WebClient.jnlp", flush=True)
+    effective_url = download(opener, url, jnlp)
+    entries, main_url = listed_jars(jnlp, effective_url)
+    print(f"Скачиваю и проверяю {len(entries)} JAR из JNLP", flush=True)
+    for name, url in entries.items():
+        is_main = url == main_url
+        path = jars / "WebClient.jar" if is_main else jars / "lib" / name
+        download(opener, url, path)
+        check_jar(path, main_class.replace(".", "/") + ".class" if is_main else None)
+    print(f"Скачиваю и проверяю {len(JAXB)} библиотек JAXB из Maven Central", flush=True)
+    for artifact in JAXB:
+        path = jars / "compat" / PurePosixPath(artifact).name
+        download(opener, MAVEN + artifact, path)
+        check_jar(path)
+    print("JNLP и все JAR проверены", flush=True)
 
 
-if __name__ == "__main__":
+try:
     main()
-CTLEOF
-chmod +x "${CLI_PATH}"
+except (RuntimeError, ValueError, OSError) as exc:
+    sys.exit(f"Ошибка загрузки: {exc}")
+DOWNLOAD_PY
+}
 
-if [[ ! -f "${ENV_FILE}" ]]; then
-  cat <<'ENVEOF' > "${ENV_FILE}"
-FB_USER=
-FB_PASS=
-IMAP_HOST=imap.rambler.ru
-IMAP_PORT=993
-IMAP_USER=
-IMAP_PASS=
-ENVEOF
-  chmod 600 "${ENV_FILE}"
+write_runtime() {
+    cat > "$1/farmbazis.py" <<'RUNTIME_PY'
+import email.policy
+from email.parser import BytesParser
+from email.utils import parseaddr, parsedate_to_datetime
+import getpass
+import imaplib
+import os
+from pathlib import Path
+import random
+import re
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ENV_PATH = Path("/etc/farmbazis.env")
+SERVICE = "farmbazis-autologin.service"
+TIMER = "farmbazis-autologin.timer"
+RELEASE = Path(__file__).resolve().parent
+DEFAULTS = {
+    "FB_USER": "",
+    "FB_PASS": "",
+    "IMAP_HOST": "imap.rambler.ru",
+    "IMAP_PORT": "993",
+    "IMAP_USER": "",
+    "IMAP_PASS": "",
+}
+SENDER = "reports@farmbazis.ru"
+
+
+def read_config(path=ENV_PATH):
+    config = DEFAULTS.copy()
+    if path.exists():
+        for raw in path.read_text(encoding="utf-8").split("\n"):
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = (part.strip() for part in line.split("=", 1))
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            config[key] = value
+    return config
+
+
+def write_config(config):
+    if any("\n" in value or "\r" in value for value in config.values()):
+        raise ValueError("Параметры должны быть однострочными")
+    fd, name = tempfile.mkstemp(prefix=".farmbazis.env.", dir=ENV_PATH.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            for key, value in config.items():
+                file.write(f"{key}='{value}'\n")
+        os.replace(name, ENV_PATH)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def validate(config, *keys):
+    missing = [key for key in keys if not config.get(key)]
+    if missing:
+        raise ValueError("Заполните " + ", ".join(missing))
+    try:
+        port = int(config["IMAP_PORT"])
+        if 1 <= port <= 65535:
+            return
+    except ValueError:
+        pass
+    raise ValueError("Порт IMAP должен быть числом от 1 до 65535")
+
+
+def configure():
+    if not sys.stdin.isatty():
+        raise ValueError("Для ввода настроек откройте терминал")
+    config = read_config()
+    fields = (
+        ("FB_USER", "Телефон или логин WebClient"),
+        ("FB_PASS", "Пароль WebClient"),
+        ("IMAP_HOST", "Сервер IMAP"),
+        ("IMAP_PORT", "Порт IMAP"),
+        ("IMAP_USER", "Адрес почты"),
+        ("IMAP_PASS", "Пароль приложения почты"),
+    )
+    for key, label in fields:
+        current = config[key] or DEFAULTS[key]
+        hint = ""
+        if DEFAULTS[key]:
+            hint = f" [{current}]"
+        elif current:
+            hint = " (Enter — оставить текущее значение)"
+        if key in ("FB_PASS", "IMAP_PASS"):
+            value = getpass.getpass(f"{label}{hint}: ")
+        else:
+            value = input(f"{label}{hint}: ").strip()
+        config[key] = value or current
+    validate(config, "FB_USER", "FB_PASS", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
+    write_config(config)
+    print(f"Настройки сохранены в {ENV_PATH}.")
+
+
+def open_imap(config):
+    validate(config, "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
+    mailbox = imaplib.IMAP4_SSL(
+        config["IMAP_HOST"], int(config["IMAP_PORT"]),
+        ssl_context=ssl.create_default_context(), timeout=12,
+    )
+    try:
+        mailbox.login(config["IMAP_USER"], config["IMAP_PASS"])
+        status, _ = mailbox.select("INBOX", readonly=True)
+        if status != "OK":
+            raise RuntimeError("IMAP не открыл INBOX")
+    except Exception:
+        try:
+            mailbox.shutdown()
+        except OSError:
+            pass
+        raise
+    return mailbox
+
+
+def fetch_confirm_code(config, since):
+    deadline = time.monotonic() + 90
+    with open_imap(config) as mailbox:
+        while time.monotonic() < deadline:
+            status, data = mailbox.uid("SEARCH", None, f'(HEADER FROM "{SENDER}")')
+            if status != "OK":
+                raise RuntimeError("Сервер IMAP отклонил поиск письма")
+            for uid in reversed(data[0].split()[-15:]):
+                status, parts = mailbox.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (FROM DATE SUBJECT)])")
+                if status != "OK":
+                    continue
+                raw = next((part[1] for part in parts if isinstance(part, tuple)), None)
+                if raw is None:
+                    continue
+                msg = BytesParser(policy=email.policy.default).parsebytes(raw)
+                if parseaddr(str(msg.get("From", "")))[1].lower() != SENDER:
+                    continue
+                match = re.search(r"Код подтверждения\s+([0-9]{5})(?![0-9])", str(msg.get("Subject", "")))
+                try:
+                    sent = parsedate_to_datetime(str(msg.get("Date", ""))).timestamp()
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if match and sent + 10 >= since:
+                    return match.group(1)
+            time.sleep(3)
+    raise TimeoutError("Письмо с кодом подтверждения не получено за 90 секунд")
+
+
+def xdo(*args, text=None):
+    return subprocess.run(
+        ["xdotool", *args], input=text, text=True, encoding="utf-8",
+        check=True, timeout=15,
+    )
+
+
+def auth_window(proc, timeout, min_height=0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Java завершилась с кодом {proc.returncode}. Подробности в журнале службы")
+        found = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", "Авторизация"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.split()
+        if found:
+            window = found[-1]
+            result = subprocess.run(
+                ["xdotool", "getwindowgeometry", "--shell", window],
+                capture_output=True, text=True, timeout=5,
+            )
+            geometry = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            if result.returncode == 0 and {"WIDTH", "HEIGHT"} <= geometry.keys():
+                width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+                if height > min_height:
+                    return window, width, height
+        time.sleep(0.3)
+    if min_height:
+        raise TimeoutError("Форма выбора E-Mail не появилась после ввода пароля")
+    raise TimeoutError("Окно «Авторизация» не появилось")
+
+
+def click(window, x, y):
+    xdo("mousemove", "--window", window, str(x), str(y), "click", "1")
+    time.sleep(0.15)
+
+
+def type_value(value):
+    xdo("type", "--delay", "35", "--file", "-", text=value)
+
+
+def run_login(config):
+    validate(config, "FB_USER", "FB_PASS", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
+    Path("client").mkdir(exist_ok=True)
+    jars = RELEASE / "jars"
+    classpath = ":".join(str(jars / path) for path in ("WebClient.jar", "lib/*", "compat/*"))
+    proc = subprocess.Popen([
+        str(RELEASE / "java"), "--module-path", "/usr/share/openjfx/lib", "--add-modules",
+        "javafx.controls,javafx.fxml,javafx.web,javafx.swing,javafx.graphics",
+        "-Dfile.encoding=UTF-8", "-Xmx1G", "-cp", classpath, "ru.farmnet.webclient.WebClient",
+    ])
+    try:
+        window, _, height = auth_window(proc, 40)
+        xdo("windowfocus", window)
+        for y, value in ((36, config["FB_USER"]), (75, config["FB_PASS"])):
+            click(window, 260, y)
+            xdo("key", "ctrl+a", "BackSpace")
+            type_value(value)
+        xdo("key", "Return")
+
+        window, width, expanded_height = auth_window(proc, 12, height + 10)
+        xdo("windowfocus", window)
+        coordinates = (
+            ("FB_EMAIL_DX", int(width * 0.36)), ("FB_EMAIL_DY", int(expanded_height * 0.72)),
+            ("FB_CODE_DX", int(width * 0.65)), ("FB_CODE_DY", int(expanded_height * 0.56)),
+        )
+        email_x, email_y, code_x, code_y = (int(config.get(key) or value) for key, value in coordinates)
+        since = time.time()
+        click(window, email_x, email_y)
+        print("Запрошен код по E-Mail, ожидаю письмо.")
+        code = fetch_confirm_code(config, since)
+        click(window, code_x, code_y)
+        type_value(code)
+        xdo("key", "Return")
+        print("Код передан клиенту. Закрываю клиент через 15–25 секунд.")
+        time.sleep(random.uniform(15, 25))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def main():
+    args = sys.argv[1:]
+    if args in ([], ["help"], ["--help"]):
+        print(
+            "farmbazis-ctl config     — настроить WebClient и почту, включить расписание\n"
+            "farmbazis-ctl test-imap  — проверить подключение к INBOX\n"
+            "farmbazis-ctl run-now    — запустить один вход через systemd\n"
+            "farmbazis-ctl status     — показать расписание и журнал последнего запуска\n"
+            "farmbazis-ctl restart    — перезапустить расписание"
+        )
+        return
+    if args == ["--login"]:
+        path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / ENV_PATH.name
+        run_login(read_config(path))
+        return
+    if args == ["status"]:
+        subprocess.run(["systemctl", "list-timers", "--all", "--no-pager", TIMER], check=True)
+        subprocess.run(["journalctl", "--unit", SERVICE, "--no-pager", "-n", "15"], check=True)
+        return
+    if os.geteuid() != 0:
+        raise ValueError("Запустите команду через sudo")
+    if args == ["--init-config"]:
+        if not ENV_PATH.exists():
+            write_config(DEFAULTS)
+    elif args == ["--check-config"]:
+        validate(read_config(), "FB_USER", "FB_PASS", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
+    elif args == ["--configure-only"]:
+        configure()
+    elif args in (["config"], ["set"], ["creds"]):
+        configure()
+        subprocess.run(["systemctl", "enable", "--now", TIMER], check=True)
+    elif args == ["test-imap"]:
+        with open_imap(read_config()):
+            print("IMAP OK. Папка INBOX доступна.")
+    elif args == ["run-now"]:
+        validate(read_config(), "FB_USER", "FB_PASS", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
+        subprocess.run(["systemctl", "start", SERVICE], check=True)
+        print(f"Запуск завершён. Журнал: sudo journalctl -u {SERVICE} -n 25 --no-pager")
+    elif args == ["restart"]:
+        subprocess.run(["systemctl", "restart", TIMER], check=True)
+    else:
+        raise ValueError("Неизвестная команда. Список: farmbazis-ctl --help")
+
+
+try:
+    main()
+except (EOFError, KeyboardInterrupt):
+    sys.exit("Настройка прервана")
+except imaplib.IMAP4.error:
+    sys.exit("Ошибка IMAP. Проверьте, что IMAP включён, и укажите действующий пароль приложения.")
+except subprocess.CalledProcessError as exc:
+    sys.exit(f"Команда {exc.cmd[0]} завершилась с ошибкой (код {exc.returncode})")
+except subprocess.TimeoutExpired as exc:
+    sys.exit(f"Истекло время ожидания команды {exc.cmd[0]}")
+except (ValueError, OSError, RuntimeError) as exc:
+    sys.exit(f"Ошибка: {exc}")
+RUNTIME_PY
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --check-downloads)
+        [[ $# == 1 ]] || fail "Укажите только --check-downloads"
+        command -v python3 >/dev/null || fail "Установите python3 для проверки загрузок"
+        stage="$(mktemp -d)"
+        step=загрузка
+        download_release "$stage"
+        exit 0
+        ;;
+    ""|--no-config)
+        [[ $# -le 1 ]] || fail "Список параметров: --help"
+        ;;
+    *)
+        fail "Неизвестный параметр. Список: --help"
+        ;;
+esac
+
+[[ $EUID -eq 0 ]] || fail "Запустите через sudo bash install_farmbazis.sh"
+command -v apt-get >/dev/null || fail "Нужен Linux с apt (Debian или Ubuntu)"
+command -v flock >/dev/null || fail "Нужен flock из util-linux"
+systemd_version="$(systemctl show --property=Version --value)" || fail "Нужен запущенный systemd"
+[[ "$systemd_version" =~ ^([0-9]+) && ${BASH_REMATCH[1]} -ge 247 ]] \
+    || fail "Нужен systemd версии 247 или новее"
+exec 9>/run/lock/farmbazis-install.lock
+flock -n 9 || fail "Установщик FarmBazis уже запущен"
+
+configure_now=false
+if [[ ${1:-} != --no-config ]]; then
+    [[ -t 0 ]] || fail "Откройте терминал для настройки или передайте --no-config"
+    while true; do
+        read -r -p "Ввести настройки WebClient и почты после установки? [Д/н] " answer
+        case "$answer" in
+            ""|д|Д|да|Да|y|Y|yes) configure_now=true; break ;;
+            н|Н|нет|Нет|n|N|no) break ;;
+            *) printf 'Введите Д или Н.\n' ;;
+        esac
+    done
 fi
 
-echo "[6/6] Запуск и включение systemd-сервиса..."
-cat <<'SVCEOF' > "${SERVICE_FILE}"
+[[ ! -L "$ENV_FILE" && ( ! -e "$ENV_FILE" || -f "$ENV_FILE" ) ]] \
+    || fail "$ENV_FILE должен быть обычным файлом"
+[[ ! -e "$APP_DIR/current" || -L "$APP_DIR/current" ]] \
+    || fail "$APP_DIR/current должен быть ссылкой на выпуск"
+
+step=пакеты
+packages=(ca-certificates python3 xvfb xauth xdotool openjfx)
+export DEBIAN_FRONTEND=noninteractive
+printf 'Проверяю пакеты apt\n'
+apt-get -o Acquire::Retries=3 --error-on=any update
+if [[ -z "${JAVA_BIN:-}" ]]; then
+    candidate="$(LC_ALL=C apt-cache policy openjdk-21-jre | awk '/Candidate:/ { print $2 }')"
+    [[ -n "$candidate" && "$candidate" != "(none)" ]] \
+        || fail "Нет пакета openjdk-21-jre. Установите Java 21 и передайте sudo env JAVA_BIN=/путь/к/bin/java bash install_farmbazis.sh."
+    packages+=(openjdk-21-jre)
+    JAVA_BIN="/usr/lib/jvm/java-21-openjdk-$(dpkg --print-architecture)/bin/java"
+fi
+apt-get -o Acquire::Retries=3 install -y "${packages[@]}"
+[[ "$JAVA_BIN" = /* && -x "$JAVA_BIN" ]] || fail "JAVA_BIN должен указывать на исполняемый файл Java 21"
+java_version="$("$JAVA_BIN" -XshowSettings:properties -version 2>&1)"
+[[ "$java_version" =~ java\.specification\.version[[:space:]]*=[[:space:]]*21([[:space:]]|$) ]] \
+    || fail "Выбранный JAVA_BIN не относится к Java 21"
+[[ -r "$JFX_PATH/javafx.controls.jar" ]] || fail "Не найдены модули JavaFX в $JFX_PATH"
+
+step=загрузка
+install -d -m 0755 "$APP_DIR/releases"
+stage="$(mktemp -d "$APP_DIR/releases/.install.XXXXXXXX")"
+mkdir "$stage/release"
+download_release "$stage/release"
+write_runtime "$stage/release"
+ln -s -- "$JAVA_BIN" "$stage/release/java"
+
+step="проверка Java и systemd"
+if ! id -u "$RUN_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir /var/lib/farmbazis --no-create-home --shell /usr/sbin/nologin "$RUN_USER"
+fi
+chmod 0755 "$stage"
+jars="$stage/release/jars"
+runuser -u "$RUN_USER" -- "$JAVA_BIN" \
+    --module-path "$JFX_PATH" --add-modules "$JFX_MODULES" \
+    --dry-run -cp "$jars/WebClient.jar:$jars/lib/*:$jars/compat/*" "$MAIN_CLASS"
+
+cat > "$stage/$SERVICE_NAME" <<'SERVICE'
 [Unit]
-Description=FarmBazis WebClient Weekday Autologin
-After=network-online.target
+Description=FarmBazis WebClient login
 Wants=network-online.target
+After=network-online.target
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/python3 /opt/farmbazis/farmbazis_autologin.py
-Restart=always
-RestartSec=15
+Type=oneshot
+User=farmbazis
+StateDirectory=farmbazis
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/farmbazis
+Environment=HOME=/var/lib/farmbazis
+LoadCredential=farmbazis.env:/etc/farmbazis.env
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=4min
+ExecStart=/usr/bin/xvfb-run -a -e /dev/stderr -s "-screen 0 1280x720x24 -nolisten tcp" /usr/bin/python3 -u /opt/farmbazis/current/farmbazis.py --login
+SERVICE
+
+cat > "$stage/$TIMER_NAME" <<'TIMER'
+[Unit]
+Description=FarmBazis WebClient weekday login schedule
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:15:00
+RandomizedDelaySec=35min
+AccuracySec=1s
+Persistent=false
 
 [Install]
-WantedBy=multi-user.target
-SVCEOF
+WantedBy=timers.target
+TIMER
 
+systemd-analyze verify "$stage/$SERVICE_NAME" "$stage/$TIMER_NAME"
+
+step=настройка
+umask 077
+runtime="$stage/release/farmbazis.py"
+python3 "$runtime" --init-config
+chown root:root "$ENV_FILE"
+chmod 0600 "$ENV_FILE"
+if "$configure_now"; then
+    python3 "$runtime" --configure-only
+fi
+
+step=развёртывание
+umask 022
+enable_timer="$configure_now"
+if systemctl is-enabled --quiet "$TIMER_NAME" 2>/dev/null || systemctl is-active --quiet "$TIMER_NAME"; then
+    enable_timer=true
+fi
+if [[ ! -L "$APP_DIR/current" && -f "$SYSTEMD_DIR/$SERVICE_NAME" ]]; then
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        enable_timer=true
+        systemctl stop "$SERVICE_NAME"
+    fi
+    if systemctl is-enabled --quiet "$SERVICE_NAME"; then
+        enable_timer=true
+        systemctl disable "$SERVICE_NAME"
+    fi
+fi
+
+release="$(date -u +%Y%m%dT%H%M%SZ)-${stage##*.}"
+mv -T -- "$stage/release" "$APP_DIR/releases/$release"
+ln -s -- "releases/$release" "$stage/current"
+install -m 0644 "$stage/$SERVICE_NAME" "$stage/$TIMER_NAME" "$SYSTEMD_DIR/"
+cat > "$stage/farmbazis-ctl" <<'CTL'
+#!/bin/sh
+exec /usr/bin/python3 /opt/farmbazis/current/farmbazis.py "$@"
+CTL
+install -D -m 0755 "$stage/farmbazis-ctl" /usr/local/bin/farmbazis-ctl
+mv -Tf -- "$stage/current" "$APP_DIR/current"
 systemctl daemon-reload
-systemctl enable --now "${SERVICE_NAME}"
 
-echo ""
-echo "Готово! Дальше выполните:"
-echo "  1) farmbazis-ctl config"
-echo "  2) farmbazis-ctl test-imap"
-echo "  3) farmbazis-ctl run-now"
+if "$enable_timer" && python3 "$APP_DIR/current/farmbazis.py" --check-config; then
+    systemctl enable --now "$TIMER_NAME"
+    printf 'Готово. Расписание включено. Проверка: sudo farmbazis-ctl test-imap\n'
+else
+    if systemctl is-active --quiet "$TIMER_NAME" || systemctl is-enabled --quiet "$TIMER_NAME" 2>/dev/null; then
+        systemctl disable --now "$TIMER_NAME"
+    fi
+    printf 'Готово. Чтобы ввести настройки и включить расписание: sudo farmbazis-ctl config\n'
+fi
